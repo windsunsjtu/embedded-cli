@@ -1,7 +1,6 @@
 #ifndef EMBEDDED_CLI_H
 #define EMBEDDED_CLI_H
 
-
 #ifdef __cplusplus
 
 extern "C" {
@@ -29,13 +28,44 @@ extern "C" {
 // convert size in bytes to size in terms of CLI_UINTs (rounded up
 // if bytes is not divisible by size of single CLI_UINT)
 #define BYTES_TO_CLI_UINTS(bytes) \
-  (((bytes) + CLI_UINT_SIZE - 1)/CLI_UINT_SIZE)
+    (((bytes) + CLI_UINT_SIZE - 1) / CLI_UINT_SIZE)
 
 typedef struct CliCommand CliCommand;
 typedef struct CliCommandBinding CliCommandBinding;
 typedef struct EmbeddedCli EmbeddedCli;
 typedef struct EmbeddedCliConfig EmbeddedCliConfig;
+typedef struct CliHistoryPersistence CliHistoryPersistence;
 
+/**
+ * History persistence callbacks for external storage (KVDB, Flash, EEPROM, etc.)
+ */
+struct CliHistoryPersistence {
+    /**
+     * Load history from storage (called during CLI initialization)
+     * @param cli - CLI instance (can be used for logging)
+     * @param context - User context (e.g., KVDB handle, Flash address)
+     * @param buffer - Destination buffer (provided by CLI)
+     * @param bufferSize - Buffer size in bytes
+     * @return Number of bytes loaded (0 = no history or load failed)
+     */
+    uint16_t (*load)(EmbeddedCli *cli, void *context, char *buffer, uint16_t bufferSize);
+
+    /**
+     * Save history to storage (called when new command is added to history)
+     * User can decide whether to save immediately or defer (e.g., batch save)
+     * @param cli - CLI instance (can be used for logging)
+     * @param context - User context
+     * @param buffer - History buffer (null-separated strings)
+     * @param usedSize - Used bytes in buffer
+     * @return true if save successful or deferred, false on error
+     */
+    bool (*save)(EmbeddedCli *cli, void *context, const char *buffer, uint16_t usedSize);
+
+    /**
+     * User context pointer (e.g., KVDB handle, Flash address, state struct)
+     */
+    void *context;
+};
 
 struct CliCommand {
     /**
@@ -126,7 +156,7 @@ struct EmbeddedCliConfig {
      * input
      */
     const char *invitation;
-    
+
     /**
      * Size of buffer that is used to store characters until they're processed
      */
@@ -170,6 +200,12 @@ struct EmbeddedCliConfig {
      * complete current command manually.
      */
     bool enableAutoComplete;
+
+    /**
+     * Optional: History persistence callbacks
+     * If NULL, history is stored in memory only (default behavior)
+     */
+    CliHistoryPersistence *historyPersistence;
 };
 
 /**
@@ -307,6 +343,5 @@ uint16_t embeddedCliGetTokenCount(const char *tokenizedStr);
 #ifdef __cplusplus
 }
 #endif
-
 
 #endif //EMBEDDED_CLI_H

@@ -11,13 +11,13 @@
 #endif
 
 #define PREPARE_IMPL(t) \
-  EmbeddedCliImpl* impl = (EmbeddedCliImpl*)t->_impl
+    EmbeddedCliImpl *impl = (EmbeddedCliImpl *)t->_impl
 
 #define IS_FLAG_SET(flags, flag) (((flags) & (flag)) != 0)
 
 #define SET_FLAG(flags, flag) ((flags) |= (flag))
 
-#define UNSET_U8FLAG(flags, flag) ((flags) &= (uint8_t) ~(flag))
+#define UNSET_U8FLAG(flags, flag) ((flags) &= (uint8_t)~(flag))
 
 /**
  * Marks binding as candidate for autocompletion
@@ -177,6 +177,11 @@ struct EmbeddedCliImpl {
      * 0 = end of command
      */
     uint16_t cursorPos;
+
+    /**
+     * History persistence callbacks (NULL if persistence disabled)
+     */
+    CliHistoryPersistence *historyPersistence;
 };
 
 struct AutocompletedCommand {
@@ -345,7 +350,7 @@ static void writeToOutput(EmbeddedCli *cli, const char *str);
  * @param count
  * @param direction: true = forward (right), false = backward (left)
  */
-static void moveCursor(EmbeddedCli* cli, uint16_t count, bool direction);
+static void moveCursor(EmbeddedCli *cli, uint16_t count, bool direction);
 
 /**
  * Returns true if provided char is a supported control char:
@@ -394,11 +399,12 @@ static bool fifoBufPush(FifoBuf *buffer, char a);
  * So after addition, it will always be on top
  * If available size is not enough (and total size is enough) old elements will
  * be removed from history so this item can be put to it
+ * @param cli - CLI instance (for persistence callbacks)
  * @param history
  * @param str
  * @return true if string was put in history
  */
-static bool historyPut(CliHistory *history, const char *str);
+static bool historyPut(EmbeddedCli *cli, CliHistory *history, const char *str);
 
 /**
  * Get item from history. Items are counted from 1 so if item is 0 or greater
@@ -426,7 +432,8 @@ static void historyRemove(CliHistory *history, const char *str);
  */
 static uint16_t getTokenPosition(const char *tokenizedStr, uint16_t pos);
 
-EmbeddedCliConfig *embeddedCliDefaultConfig(void) {
+EmbeddedCliConfig *embeddedCliDefaultConfig(void)
+{
     defaultConfig.rxBufferSize = 64;
     defaultConfig.cmdBufferSize = 64;
     defaultConfig.historyBufferSize = 128;
@@ -435,31 +442,33 @@ EmbeddedCliConfig *embeddedCliDefaultConfig(void) {
     defaultConfig.maxBindingCount = 8;
     defaultConfig.enableAutoComplete = true;
     defaultConfig.invitation = "> ";
+    defaultConfig.historyPersistence = NULL;
     return &defaultConfig;
 }
 
-uint16_t embeddedCliRequiredSize(EmbeddedCliConfig *config) {
-    uint16_t bindingCount = (uint16_t) (config->maxBindingCount + cliInternalBindingCount);
-    return (uint16_t) (CLI_UINT_SIZE * (
-            BYTES_TO_CLI_UINTS(sizeof(EmbeddedCli)) +
-            BYTES_TO_CLI_UINTS(sizeof(EmbeddedCliImpl)) +
-            BYTES_TO_CLI_UINTS(config->rxBufferSize * sizeof(char)) +
-            BYTES_TO_CLI_UINTS(config->cmdBufferSize * sizeof(char)) +
-            BYTES_TO_CLI_UINTS(config->historyBufferSize * sizeof(char)) +
-            BYTES_TO_CLI_UINTS(bindingCount * sizeof(CliCommandBinding)) +
-            BYTES_TO_CLI_UINTS(bindingCount * sizeof(uint8_t))));
+uint16_t embeddedCliRequiredSize(EmbeddedCliConfig *config)
+{
+    uint16_t bindingCount = (uint16_t)(config->maxBindingCount + cliInternalBindingCount);
+    return (uint16_t)(CLI_UINT_SIZE * (BYTES_TO_CLI_UINTS(sizeof(EmbeddedCli)) +
+                                       BYTES_TO_CLI_UINTS(sizeof(EmbeddedCliImpl)) +
+                                       BYTES_TO_CLI_UINTS(config->rxBufferSize * sizeof(char)) +
+                                       BYTES_TO_CLI_UINTS(config->cmdBufferSize * sizeof(char)) +
+                                       BYTES_TO_CLI_UINTS(config->historyBufferSize * sizeof(char)) +
+                                       BYTES_TO_CLI_UINTS(bindingCount * sizeof(CliCommandBinding)) +
+                                       BYTES_TO_CLI_UINTS(bindingCount * sizeof(uint8_t))));
 }
 
-EmbeddedCli *embeddedCliNew(EmbeddedCliConfig *config) {
+EmbeddedCli *embeddedCliNew(EmbeddedCliConfig *config)
+{
     EmbeddedCli *cli = NULL;
 
-    uint16_t bindingCount = (uint16_t) (config->maxBindingCount + cliInternalBindingCount);
+    uint16_t bindingCount = (uint16_t)(config->maxBindingCount + cliInternalBindingCount);
 
     size_t totalSize = embeddedCliRequiredSize(config);
 
     bool allocated = false;
     if (config->cliBuffer == NULL) {
-        config->cliBuffer = (CLI_UINT *) malloc(totalSize); // malloc guarantees alignment.
+        config->cliBuffer = (CLI_UINT *)malloc(totalSize); // malloc guarantees alignment.
         if (config->cliBuffer == NULL)
             return NULL;
         allocated = true;
@@ -471,27 +480,55 @@ EmbeddedCli *embeddedCliNew(EmbeddedCliConfig *config) {
 
     memset(buf, 0, totalSize);
 
-    cli = (EmbeddedCli *) buf;
+    cli = (EmbeddedCli *)buf;
     buf += BYTES_TO_CLI_UINTS(sizeof(EmbeddedCli));
 
-    cli->_impl = (EmbeddedCliImpl *) buf;
+    cli->_impl = (EmbeddedCliImpl *)buf;
     buf += BYTES_TO_CLI_UINTS(sizeof(EmbeddedCliImpl));
 
     PREPARE_IMPL(cli);
-    impl->rxBuffer.buf = (char *) buf;
+    impl->rxBuffer.buf = (char *)buf;
     buf += BYTES_TO_CLI_UINTS(config->rxBufferSize * sizeof(char));
 
-    impl->cmdBuffer = (char *) buf;
+    impl->cmdBuffer = (char *)buf;
     buf += BYTES_TO_CLI_UINTS(config->cmdBufferSize * sizeof(char));
 
-    impl->bindings = (CliCommandBinding *) buf;
+    impl->bindings = (CliCommandBinding *)buf;
     buf += BYTES_TO_CLI_UINTS(bindingCount * sizeof(CliCommandBinding));
 
-    impl->bindingsFlags = (uint8_t *) buf;
+    impl->bindingsFlags = (uint8_t *)buf;
     buf += BYTES_TO_CLI_UINTS(bindingCount);
 
-    impl->history.buf = (char *) buf;
+    impl->history.buf = (char *)buf;
     impl->history.bufferSize = config->historyBufferSize;
+
+    // Save persistence callbacks
+    impl->historyPersistence = config->historyPersistence;
+
+    // Load history from storage if persistence is enabled
+    if (impl->historyPersistence != NULL && impl->historyPersistence->load != NULL) {
+        uint16_t loaded = impl->historyPersistence->load(
+            cli,
+            impl->historyPersistence->context,
+            impl->history.buf,
+            impl->history.bufferSize);
+
+        if (loaded > 0) {
+            // Calculate number of loaded items
+            impl->history.itemsCount = 0;
+            for (uint16_t i = 0; i < loaded; i++) {
+                if (impl->history.buf[i] == '\0') {
+                    if (i + 1 >= loaded || impl->history.buf[i + 1] == '\0')
+                        break;
+                    impl->history.itemsCount++;
+                }
+            }
+            // Count first item if buffer is not empty
+            if (loaded > 0 && impl->history.buf[0] != '\0')
+                impl->history.itemsCount++;
+        }
+        // If load failed, silently use empty history
+    }
 
     if (allocated)
         SET_FLAG(impl->flags, CLI_FLAG_ALLOCATED);
@@ -504,7 +541,7 @@ EmbeddedCli *embeddedCliNew(EmbeddedCliConfig *config) {
     impl->rxBuffer.back = 0;
     impl->cmdMaxSize = config->cmdBufferSize;
     impl->bindingsCount = 0;
-    impl->maxBindingsCount = (uint16_t) (config->maxBindingCount + cliInternalBindingCount);
+    impl->maxBindingsCount = (uint16_t)(config->maxBindingCount + cliInternalBindingCount);
     impl->lastChar = '\0';
     impl->invitation = config->invitation;
     impl->cursorPos = 0;
@@ -514,11 +551,13 @@ EmbeddedCli *embeddedCliNew(EmbeddedCliConfig *config) {
     return cli;
 }
 
-EmbeddedCli *embeddedCliNewDefault(void) {
+EmbeddedCli *embeddedCliNewDefault(void)
+{
     return embeddedCliNew(embeddedCliDefaultConfig());
 }
 
-void embeddedCliReceiveChar(EmbeddedCli *cli, char c) {
+void embeddedCliReceiveChar(EmbeddedCli *cli, char c)
+{
     PREPARE_IMPL(cli);
 
     if (!fifoBufPush(&impl->rxBuffer, c)) {
@@ -526,12 +565,12 @@ void embeddedCliReceiveChar(EmbeddedCli *cli, char c) {
     }
 }
 
-void embeddedCliProcess(EmbeddedCli *cli) {
+void embeddedCliProcess(EmbeddedCli *cli)
+{
     if (cli->writeChar == NULL)
         return;
 
     PREPARE_IMPL(cli);
-
 
     if (!IS_FLAG_SET(impl->flags, CLI_FLAG_INIT_COMPLETE)) {
         SET_FLAG(impl->flags, CLI_FLAG_INIT_COMPLETE);
@@ -565,7 +604,8 @@ void embeddedCliProcess(EmbeddedCli *cli) {
     }
 }
 
-bool embeddedCliAddBinding(EmbeddedCli *cli, CliCommandBinding binding) {
+bool embeddedCliAddBinding(EmbeddedCli *cli, CliCommandBinding binding)
+{
     PREPARE_IMPL(cli);
     if (impl->bindingsCount == impl->maxBindingsCount)
         return false;
@@ -576,7 +616,8 @@ bool embeddedCliAddBinding(EmbeddedCli *cli, CliCommandBinding binding) {
     return true;
 }
 
-void embeddedCliPrint(EmbeddedCli *cli, const char *string) {
+void embeddedCliPrint(EmbeddedCli *cli, const char *string)
+{
     if (cli->writeChar == NULL)
         return;
 
@@ -607,7 +648,8 @@ void embeddedCliPrint(EmbeddedCli *cli, const char *string) {
     }
 }
 
-void embeddedCliFree(EmbeddedCli *cli) {
+void embeddedCliFree(EmbeddedCli *cli)
+{
     PREPARE_IMPL(cli);
     if (IS_FLAG_SET(impl->flags, CLI_FLAG_ALLOCATED)) {
         // allocation is done in single call to malloc, so need only single free
@@ -615,7 +657,8 @@ void embeddedCliFree(EmbeddedCli *cli) {
     }
 }
 
-void embeddedCliTokenizeArgs(char *args) {
+void embeddedCliTokenizeArgs(char *args)
+{
     if (args == NULL)
         return;
 
@@ -657,7 +700,8 @@ void embeddedCliTokenizeArgs(char *args) {
     args[insertPos + 1] = '\0';
 }
 
-const char *embeddedCliGetToken(const char *tokenizedStr, uint16_t pos) {
+const char *embeddedCliGetToken(const char *tokenizedStr, uint16_t pos)
+{
     uint16_t i = getTokenPosition(tokenizedStr, pos);
 
     if (i != CLI_TOKEN_NPOS)
@@ -666,7 +710,8 @@ const char *embeddedCliGetToken(const char *tokenizedStr, uint16_t pos) {
         return NULL;
 }
 
-char *embeddedCliGetTokenVariable(char *tokenizedStr, uint16_t pos) {
+char *embeddedCliGetTokenVariable(char *tokenizedStr, uint16_t pos)
+{
     uint16_t i = getTokenPosition(tokenizedStr, pos);
 
     if (i != CLI_TOKEN_NPOS)
@@ -675,7 +720,8 @@ char *embeddedCliGetTokenVariable(char *tokenizedStr, uint16_t pos) {
         return NULL;
 }
 
-uint16_t embeddedCliFindToken(const char *tokenizedStr, const char *token) {
+uint16_t embeddedCliFindToken(const char *tokenizedStr, const char *token)
+{
     if (tokenizedStr == NULL || token == NULL)
         return 0;
 
@@ -688,7 +734,8 @@ uint16_t embeddedCliFindToken(const char *tokenizedStr, const char *token) {
     return 0;
 }
 
-uint16_t embeddedCliGetTokenCount(const char *tokenizedStr) {
+uint16_t embeddedCliGetTokenCount(const char *tokenizedStr)
+{
     if (tokenizedStr == NULL || tokenizedStr[0] == '\0')
         return 0;
 
@@ -706,7 +753,8 @@ uint16_t embeddedCliGetTokenCount(const char *tokenizedStr) {
     return tokenCount;
 }
 
-static void navigateHistory(EmbeddedCli *cli, bool navigateUp) {
+static void navigateHistory(EmbeddedCli *cli, bool navigateUp)
+{
     PREPARE_IMPL(cli);
     if (impl->history.itemsCount == 0 ||
         (navigateUp && impl->history.current == impl->history.itemsCount) ||
@@ -726,7 +774,7 @@ static void navigateHistory(EmbeddedCli *cli, bool navigateUp) {
     // simple way to handle empty command the same way as others
     if (item == NULL)
         item = "";
-    uint16_t len = (uint16_t) strlen(item);
+    uint16_t len = (uint16_t)strlen(item);
     memcpy(impl->cmdBuffer, item, len);
     impl->cmdBuffer[len] = '\0';
     impl->cmdSize = len;
@@ -738,7 +786,8 @@ static void navigateHistory(EmbeddedCli *cli, bool navigateUp) {
     printLiveAutocompletion(cli);
 }
 
-static void onEscapedInput(EmbeddedCli *cli, char c) {
+static void onEscapedInput(EmbeddedCli *cli, char c)
+{
     PREPARE_IMPL(cli);
 
     if (c >= 64 && c <= 126) {
@@ -763,7 +812,8 @@ static void onEscapedInput(EmbeddedCli *cli, char c) {
     }
 }
 
-static void onCharInput(EmbeddedCli *cli, char c) {
+static void onCharInput(EmbeddedCli *cli, char c)
+{
     PREPARE_IMPL(cli);
 
     // have to reserve two extra chars for command ending (used in tokenization)
@@ -784,7 +834,8 @@ static void onCharInput(EmbeddedCli *cli, char c) {
     cli->writeChar(cli, c);
 }
 
-static void onControlInput(EmbeddedCli *cli, char c) {
+static void onControlInput(EmbeddedCli *cli, char c)
+{
     PREPARE_IMPL(cli);
 
     // process \r\n and \n\r as single \r\n command
@@ -818,10 +869,10 @@ static void onControlInput(EmbeddedCli *cli, char c) {
     } else if (c == '\t') {
         onAutocompleteRequest(cli);
     }
-
 }
 
-static void parseCommand(EmbeddedCli *cli) {
+static void parseCommand(EmbeddedCli *cli)
+{
     PREPARE_IMPL(cli);
 
     bool isEmpty = true;
@@ -836,7 +887,7 @@ static void parseCommand(EmbeddedCli *cli) {
     if (isEmpty)
         return;
     // push command to history before buffer is modified
-    historyPut(&impl->history, impl->cmdBuffer);
+    historyPut(cli, &impl->history, impl->cmdBuffer);
 
     char *cmdName = NULL;
     char *cmdArgs = NULL;
@@ -905,7 +956,8 @@ static void parseCommand(EmbeddedCli *cli) {
     }
 }
 
-static void printBindingHelp(EmbeddedCli *cli, CliCommandBinding *binding) {
+static void printBindingHelp(EmbeddedCli *cli, CliCommandBinding *binding)
+{
     if (binding->help != NULL) {
         cli->writeChar(cli, '\t');
         writeToOutput(cli, binding->help);
@@ -913,18 +965,20 @@ static void printBindingHelp(EmbeddedCli *cli, CliCommandBinding *binding) {
     }
 }
 
-static void initInternalBindings(EmbeddedCli *cli) {
+static void initInternalBindings(EmbeddedCli *cli)
+{
     CliCommandBinding b = {
-            "help",
-            "Print list of commands",
-            true,
-            NULL,
-            onHelp
+        "help",
+        "Print list of commands",
+        true,
+        NULL,
+        onHelp
     };
     embeddedCliAddBinding(cli, b);
 }
 
-static void onHelp(EmbeddedCli *cli, char *tokens, void *context) {
+static void onHelp(EmbeddedCli *cli, char *tokens, void *context)
+{
     UNUSED(context);
     PREPARE_IMPL(cli);
 
@@ -973,22 +1027,23 @@ static void onHelp(EmbeddedCli *cli, char *tokens, void *context) {
     }
 }
 
-static void onUnknownCommand(EmbeddedCli *cli, const char *name) {
+static void onUnknownCommand(EmbeddedCli *cli, const char *name)
+{
     writeToOutput(cli, "Unknown command: \"");
     writeToOutput(cli, name);
     writeToOutput(cli, "\". Write \"help\" for a list of available commands");
     writeToOutput(cli, lineBreak);
 }
 
-static AutocompletedCommand getAutocompletedCommand(EmbeddedCli *cli, const char *prefix) {
-    AutocompletedCommand cmd = {NULL, 0, 0};
+static AutocompletedCommand getAutocompletedCommand(EmbeddedCli *cli, const char *prefix)
+{
+    AutocompletedCommand cmd = { NULL, 0, 0 };
 
     size_t prefixLen = strlen(prefix);
 
     PREPARE_IMPL(cli);
     if (impl->bindingsCount == 0 || prefixLen == 0)
         return cmd;
-
 
     for (int i = 0; i < impl->bindingsCount; ++i) {
         const char *name = impl->bindings[i].name;
@@ -1014,7 +1069,7 @@ static AutocompletedCommand getAutocompletedCommand(EmbeddedCli *cli, const char
         impl->bindingsFlags[i] |= BINDING_FLAG_AUTOCOMPLETE;
 
         if (cmd.candidateCount == 0 || len < cmd.autocompletedLen)
-            cmd.autocompletedLen = (uint16_t) len;
+            cmd.autocompletedLen = (uint16_t)len;
 
         ++cmd.candidateCount;
 
@@ -1025,7 +1080,7 @@ static AutocompletedCommand getAutocompletedCommand(EmbeddedCli *cli, const char
 
         for (size_t j = impl->cmdSize; j < cmd.autocompletedLen; ++j) {
             if (cmd.firstCandidate[j] != name[j]) {
-                cmd.autocompletedLen = (uint16_t) j;
+                cmd.autocompletedLen = (uint16_t)j;
                 break;
             }
         }
@@ -1034,7 +1089,8 @@ static AutocompletedCommand getAutocompletedCommand(EmbeddedCli *cli, const char
     return cmd;
 }
 
-static void printLiveAutocompletion(EmbeddedCli *cli) {
+static void printLiveAutocompletion(EmbeddedCli *cli)
+{
     PREPARE_IMPL(cli);
 
     if (!IS_FLAG_SET(impl->flags, CLI_FLAG_AUTOCOMPLETE_ENABLED))
@@ -1065,7 +1121,8 @@ static void printLiveAutocompletion(EmbeddedCli *cli) {
     writeToOutput(cli, escSeqCursorRestore);
 }
 
-static void onAutocompleteRequest(EmbeddedCli *cli) {
+static void onAutocompleteRequest(EmbeddedCli *cli)
+{
     PREPARE_IMPL(cli);
 
     AutocompletedCommand cmd = getAutocompletedCommand(cli, impl->cmdBuffer);
@@ -1112,7 +1169,8 @@ static void onAutocompleteRequest(EmbeddedCli *cli) {
     impl->inputLineLength = impl->cmdSize;
 }
 
-static void clearCurrentLine(EmbeddedCli *cli) {
+static void clearCurrentLine(EmbeddedCli *cli)
+{
     PREPARE_IMPL(cli);
     size_t len = impl->inputLineLength + strlen(impl->invitation);
 
@@ -1126,7 +1184,8 @@ static void clearCurrentLine(EmbeddedCli *cli) {
     impl->cursorPos = 0;
 }
 
-static void writeToOutput(EmbeddedCli *cli, const char *str) {
+static void writeToOutput(EmbeddedCli *cli, const char *str)
+{
     size_t len = strlen(str);
 
     for (size_t i = 0; i < len; ++i) {
@@ -1134,7 +1193,8 @@ static void writeToOutput(EmbeddedCli *cli, const char *str) {
     }
 }
 
-static void moveCursor(EmbeddedCli* cli, uint16_t count, bool direction) {
+static void moveCursor(EmbeddedCli *cli, uint16_t count, bool direction)
+{
     // Check if we need to send any command
     if (count == 0)
         return;
@@ -1146,32 +1206,37 @@ static void moveCursor(EmbeddedCli* cli, uint16_t count, bool direction) {
     writeToOutput(cli, escBuffer);
 }
 
-static bool isControlChar(char c) {
+static bool isControlChar(char c)
+{
     return c == '\r' || c == '\n' || c == '\b' || c == '\t' || c == 0x7F;
 }
 
-static bool isDisplayableChar(char c) {
+static bool isDisplayableChar(char c)
+{
     return (c >= 32 && c <= 126);
 }
 
-static uint16_t fifoBufAvailable(FifoBuf *buffer) {
+static uint16_t fifoBufAvailable(FifoBuf *buffer)
+{
     if (buffer->back >= buffer->front)
-        return (uint16_t) (buffer->back - buffer->front);
+        return (uint16_t)(buffer->back - buffer->front);
     else
-        return (uint16_t) (buffer->size - buffer->front + buffer->back);
+        return (uint16_t)(buffer->size - buffer->front + buffer->back);
 }
 
-static char fifoBufPop(FifoBuf *buffer) {
+static char fifoBufPop(FifoBuf *buffer)
+{
     char a = '\0';
     if (buffer->front != buffer->back) {
         a = buffer->buf[buffer->front];
-        buffer->front = (uint16_t) (buffer->front + 1) % buffer->size;
+        buffer->front = (uint16_t)(buffer->front + 1) % buffer->size;
     }
     return a;
 }
 
-static bool fifoBufPush(FifoBuf *buffer, char a) {
-    uint16_t newBack = (uint16_t) (buffer->back + 1) % buffer->size;
+static bool fifoBufPush(FifoBuf *buffer, char a)
+{
+    uint16_t newBack = (uint16_t)(buffer->back + 1) % buffer->size;
     if (newBack != buffer->front) {
         buffer->buf[buffer->back] = a;
         buffer->back = newBack;
@@ -1180,7 +1245,8 @@ static bool fifoBufPush(FifoBuf *buffer, char a) {
     return false;
 }
 
-static bool historyPut(CliHistory *history, const char *str) {
+static bool historyPut(EmbeddedCli *cli, CliHistory *history, const char *str)
+{
     size_t len = strlen(str);
     // each item is ended with \0 so, need to have that much space at least
     if (history->bufferSize < len + 1)
@@ -1194,7 +1260,7 @@ static bool historyPut(CliHistory *history, const char *str) {
     while (history->itemsCount > 0) {
         const char *item = historyGet(history, history->itemsCount);
         size_t itemLen = strlen(item);
-        usedSize = ((size_t) (item - history->buf)) + itemLen + 1;
+        usedSize = ((size_t)(item - history->buf)) + itemLen + 1;
 
         size_t freeSpace = history->bufferSize - usedSize;
 
@@ -1211,10 +1277,31 @@ static bool historyPut(CliHistory *history, const char *str) {
     memcpy(history->buf, str, len + 1);
     ++history->itemsCount;
 
+    // Trigger persistence save callback
+    PREPARE_IMPL(cli);
+    if (impl->historyPersistence != NULL && impl->historyPersistence->save != NULL) {
+        // Calculate actual used size in buffer
+        uint16_t totalSize = 0;
+        for (uint16_t i = 1; i <= history->itemsCount; i++) {
+            const char *item = historyGet(history, i);
+            if (item) {
+                totalSize = (uint16_t)(totalSize + strlen(item) + 1);
+            }
+        }
+
+        // Call save callback (user decides whether to save immediately or defer)
+        impl->historyPersistence->save(
+            cli,
+            impl->historyPersistence->context,
+            history->buf,
+            totalSize);
+    }
+
     return true;
 }
 
-static const char *historyGet(CliHistory *history, uint16_t item) {
+static const char *historyGet(CliHistory *history, uint16_t item)
+{
     if (item == 0 || item > history->itemsCount)
         return NULL;
 
@@ -1223,7 +1310,8 @@ static const char *historyGet(CliHistory *history, uint16_t item) {
     return embeddedCliGetToken(history->buf, item);
 }
 
-static void historyRemove(CliHistory *history, const char *str) {
+static void historyRemove(CliHistory *history, const char *str)
+{
     if (str == NULL || history->itemsCount == 0)
         return;
     char *item = NULL;
@@ -1247,12 +1335,13 @@ static void historyRemove(CliHistory *history, const char *str) {
     }
 
     size_t len = strlen(item);
-    size_t remaining = (size_t) (history->bufferSize - (item + len + 1 - history->buf));
+    size_t remaining = (size_t)(history->bufferSize - (item + len + 1 - history->buf));
     // move everything to the right of found item
     memmove(item, &item[len + 1], remaining);
 }
 
-static uint16_t getTokenPosition(const char *tokenizedStr, uint16_t pos) {
+static uint16_t getTokenPosition(const char *tokenizedStr, uint16_t pos)
+{
     if (tokenizedStr == NULL || pos == 0)
         return CLI_TOKEN_NPOS;
     uint16_t i = 0;
