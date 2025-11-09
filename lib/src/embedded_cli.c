@@ -809,6 +809,23 @@ static void onEscapedInput(EmbeddedCli *cli, char c)
             impl->cursorPos++;
             writeToOutput(cli, escSeqCursorLeft);
         }
+
+        // Home key: \e[H or \e[1~ - move cursor to beginning
+        if (c == 'H') {
+            uint16_t cmdLen = (uint16_t)strlen(impl->cmdBuffer);
+            if (impl->cursorPos < cmdLen) {
+                moveCursor(cli, cmdLen - impl->cursorPos, CURSOR_DIRECTION_BACKWARD);
+                impl->cursorPos = cmdLen;
+            }
+        }
+
+        // End key: \e[F or \e[4~ - move cursor to end
+        if (c == 'F') {
+            if (impl->cursorPos > 0) {
+                moveCursor(cli, impl->cursorPos, CURSOR_DIRECTION_FORWARD);
+                impl->cursorPos = 0;
+            }
+        }
     }
 }
 
